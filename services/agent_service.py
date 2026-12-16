@@ -333,6 +333,14 @@ class SupervisorAgentService(Service):
                             if os.path.exists(zip_path):
                                 os.remove(zip_path)
 
+                # 4. Cluster Sync / Redis Global config diff (application à chaud sans redémarrage)
+                cluster_sync_spec = manifest.get("cluster_sync")
+                if isinstance(cluster_sync_spec, dict) and cluster_sync_spec:
+                    r = await self._call_base_hook("supervisor_apply_cluster_sync_config", cluster_sync_spec)
+                    if not r.get("success"):
+                        raise RuntimeError(r.get("error") or "Échec application configuration cluster_sync")
+                    actions_done.append("cluster_sync:applied")
+
                 mv = int(manifest.get("manifest_version") or 1)
                 await self.app.save_config_db("synced_manifest_version", str(mv), prefix=CFG_PREFIX)
                 await self.app.save_config_db("last_sync_at", datetime.utcnow().isoformat() + "Z", prefix=CFG_PREFIX)
