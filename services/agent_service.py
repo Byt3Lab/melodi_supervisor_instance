@@ -100,10 +100,6 @@ class SupervisorAgentService(Service):
         instance_name: str | None = None,
         allow_insecure_http: bool = False,
     ) -> tuple[dict[str, Any], int]:
-        server_mode = str(getattr(self.app.config, "SERVER_MODE", "central")).lower()
-        if server_mode != "central":
-            return {"success": False, "error": "L'agent Superviseur ne peut être pairé que sur une instance de type 'central'."}, 400
-
         env = str((getattr(self.app, "running_config", None) or {}).get("env") or os.environ.get("MELODI_ENV", "dev")).lower()
         crypto = self._crypto()
         ok_url, cleaned_or_err = crypto.validate_center_url(center_url, env=env, allow_insecure_http=allow_insecure_http)
@@ -116,7 +112,6 @@ class SupervisorAgentService(Service):
             "enrollment_token": enrollment_token.strip(),
             "name": (instance_name or socket.gethostname() or "melodi-instance").strip(),
             "hostname": socket.gethostname(),
-            "server_mode": server_mode,
             "boot_id": inventory.get("boot_id"),
             "boot_ts": inventory.get("boot_ts"),
             "core_version": inventory.get("core_version"),
