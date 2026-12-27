@@ -1,30 +1,50 @@
 from __future__ import annotations
 
 import asyncio
-from core.module import ApplicationModule, Permission
+from core.module import ApplicationModule, Perm
 from modules.melodi_supervisor_instance.controllers.api import SupervisorInstanceAPIController
 from modules.melodi_supervisor_instance.controllers.web import SupervisorInstanceWebController
 from modules.melodi_supervisor_instance.services.agent_service import SupervisorAgentService
+from modules.melodi_supervisor_instance.services.master_election import MasterProcessElector
 
 
 class MelodiSupervisorInstanceModule(ApplicationModule):
     def __init__(self):
         super().__init__(name="melodi_supervisor_instance", router_name="melodi_supervisor_instance")
         self._heartbeat_task: asyncio.Task | None = None
+        self._master_elector: MasterProcessElector | None = None
 
-    def _get_permissions(self):
-        return [
-            Permission(self, "agent:read", description="Consulter le statut de connexion au Superviseur Central"),
-            Permission(self, "agent:manage", description="Configurer le pairage, forcer la synchronisation ou déconnecter l'instance"),
-        ]
+    permissions = [
+        Perm("agent:read", description="Consulter le statut de connexion au Superviseur Central"),
+        Perm("agent:manage", description="Configurer le pairage, forcer la synchronisation ou déconnecter l'instance"),
+    ]
+
+    def _get_master_elector(self) -> MasterProcessElector:
+        if self._master_elector is None:
+            app_root = getattr(getattr(self.app, "config", None), "PATH_DIR_RACINE", None)
+            self._master_elector = MasterProcessElector(app_root=app_root)
+        return self._master_elector
 
     async def _heartbeat_loop(self):
         backoff = 15
+        elector = self._get_master_elector()
         while True:
             try:
+                # Seul le processus maître local communique avec le Center (failover auto si le maître meurt)
+                if not elector.try_acquire():
+                    await asyncio.sleep(10)
+                    continue
+
                 svc = SupervisorAgentService(self)
+                # Auto-enrôlement automatique si configuré par env et pas encore pairé
+                await svc.auto_enroll_if_configured()
+
                 res = await svc.send_heartbeat()
-                backoff = 15 if res is not None else min(120, backoff * 2)
+                if res is not None:
+                    raw_interval = res.get("heartbeat_interval_sec")
+                    backoff = max(5, min(300, int(raw_interval))) if raw_interval else 15
+                else:
+                    backoff = min(120, backoff * 2)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -32,6 +52,7 @@ class MelodiSupervisorInstanceModule(ApplicationModule):
             await asyncio.sleep(backoff)
 
     async def _start_heartbeat(self):
+        self._get_master_elector().try_acquire()
         if self._heartbeat_task is None or self._heartbeat_task.done():
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
@@ -42,6 +63,8 @@ class MelodiSupervisorInstanceModule(ApplicationModule):
                 await self._heartbeat_task
             except asyncio.CancelledError:
                 pass
+        if self._master_elector is not None:
+            self._master_elector.release()
 
     async def load(self):
         # 1. Appliquer automatiquement le mode 'managed' si déjà pairé en DB

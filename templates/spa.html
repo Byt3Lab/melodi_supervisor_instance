@@ -17,6 +17,9 @@
         <p class="ds-page-header-subtitle mb-0">{{ t('supervisor_instance.subtitle', 'Connexion sécurisée au Superviseur Central, verrouillage des mises à jour locales et convergence automatique.') }}</p>
       </div>
       <div class="ds-page-header-actions ds-scroll-x">
+        <span class="ds-badge" :class="status?.is_master ? 'ds-badge-primary' : 'ds-badge-secondary'">
+          [[ status?.is_master ? 'Maître PID #' + status?.master_pid : 'Worker PID #' + (status?.current_pid || '-') ]]
+        </span>
         <span class="ds-badge" :class="status?.supervision_mode === 'managed' ? 'ds-badge-success' : 'ds-badge-secondary'">
           Mode : [[ (status?.supervision_mode || 'standalone').toUpperCase() ]]
         </span>
@@ -95,6 +98,17 @@
               {{ t('supervisor_instance.disconnect_btn', 'Déconnecter du Superviseur Central (Break-Glass)') }}
             </button>
           </div>
+        </div>
+      </div>
+      <div class="col-12 col-lg-4">
+        <div class="ds-card p-4 h-100">
+          <h6 class="mb-3">{{ t('supervisor_instance.telemetry_title', 'Télémétrie du processus maître') }}</h6>
+          <div class="small mb-2">Processus actifs : <strong>[[ status.telemetry?.process_count ?? '-' ]]</strong></div>
+          <div class="small mb-2">RAM processus : <strong>[[ status.telemetry?.memory_used_mb ?? '-' ]] MB</strong></div>
+          <div class="small mb-2">RAM hôte : <strong>[[ status.telemetry?.host_memory_used_mb ?? '-' ]] / [[ status.telemetry?.host_memory_total_mb ?? '-' ]] MB</strong></div>
+          <div class="small mb-2">CPU : <strong>[[ status.telemetry?.cpu_percent ?? '-' ]]%</strong></div>
+          <div class="small mb-2">IP locale : <span class="sup-mono">[[ status.telemetry?.local_ip || '-' ]]</span></div>
+          <div class="small mb-0">Host : <strong>[[ status.telemetry?.hostname || '-' ]]</strong></div>
         </div>
       </div>
     </div>

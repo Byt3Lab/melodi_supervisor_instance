@@ -12,6 +12,7 @@ import httpx
 
 from core.service import Service
 from modules.melodi_supervisor_instance.services.crypto_client import SupervisorCryptoClient
+from modules.melodi_supervisor_instance.services.telemetry_service import SupervisorTelemetryCollector
 
 CFG_PREFIX = "melodi_supervisor_instance"
 CALLER_NAME = "melodi_supervisor_instance"
@@ -77,9 +78,52 @@ class SupervisorAgentService(Service):
             self.app.default_global_template_context["supervision_mode"] = "standalone"
         return False
 
+    def _app_root(self) -> str:
+        return str(getattr(getattr(self.app, "config", None), "PATH_DIR_RACINE", None) or os.getcwd())
+
+    def get_auto_enroll_env_config(self) -> dict[str, Any]:
+        """Lit les paramètres d'auto-enrôlement depuis les variables d'environnement."""
+        center_url = os.environ.get("MELODI_SUPERVISOR_CENTER_URL", "").strip()
+        token = os.environ.get("MELODI_SUPERVISOR_ENROLLMENT_TOKEN", "").strip()
+        instance_name = os.environ.get("MELODI_SUPERVISOR_INSTANCE_NAME", "").strip() or socket.gethostname()
+        allow_http = os.environ.get("MELODI_SUPERVISOR_ALLOW_INSECURE_HTTP", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        return {
+            "enabled": bool(center_url and token),
+            "center_url": center_url,
+            "enrollment_token": token,
+            "instance_name": instance_name,
+            "allow_insecure_http": allow_http,
+        }
+
+    async def auto_enroll_if_configured(self) -> dict[str, Any] | None:
+        """Connecte automatiquement l'instance au Center si non pairée et configurée par env."""
+        cfg = await self.load_pairing_config()
+        if cfg["paired"]:
+            return None
+        auto_cfg = self.get_auto_enroll_env_config()
+        if not auto_cfg["enabled"]:
+            return None
+        res, code = await self.pair_with_center(
+            center_url=auto_cfg["center_url"],
+            enrollment_token=auto_cfg["enrollment_token"],
+            instance_name=auto_cfg["instance_name"],
+            allow_insecure_http=auto_cfg["allow_insecure_http"],
+        )
+        return {"status_code": code, **res}
+
     async def get_public_status(self) -> dict[str, Any]:
         cfg = await self.load_pairing_config()
         inventory = await self._call_base_hook("supervisor_get_inventory")
+        elector = getattr(self.module, "_master_elector", None)
+        is_master = bool(elector.is_master) if elector is not None else False
+        master_info = elector.read_current_master_info() if elector is not None else {"master_pid": os.getpid()}
+        telemetry = SupervisorTelemetryCollector.collect(self._app_root())
+        auto_cfg = self.get_auto_enroll_env_config()
         return {
             "paired": cfg["paired"],
             "supervision_mode": getattr(self.app, "supervision_mode", "standalone"),
@@ -89,6 +133,12 @@ class SupervisorAgentService(Service):
             "last_sync_at": cfg["last_sync_at"],
             "last_sync_status": cfg["last_sync_status"],
             "synced_manifest_version": cfg["synced_manifest_version"],
+            "is_master": is_master,
+            "master_pid": master_info.get("master_pid"),
+            "current_pid": os.getpid(),
+            "node_fingerprint": SupervisorTelemetryCollector.compute_node_fingerprint(self._app_root()),
+            "auto_enroll_configured": auto_cfg["enabled"],
+            "telemetry": telemetry,
             "inventory": inventory,
         }
 
@@ -108,15 +158,19 @@ class SupervisorAgentService(Service):
 
         cleaned_url = cleaned_or_err
         inventory = await self._call_base_hook("supervisor_get_inventory")
+        telemetry = SupervisorTelemetryCollector.collect(self._app_root())
+        node_fingerprint = SupervisorTelemetryCollector.compute_node_fingerprint(self._app_root())
         payload = {
             "enrollment_token": enrollment_token.strip(),
             "name": (instance_name or socket.gethostname() or "melodi-instance").strip(),
             "hostname": socket.gethostname(),
+            "node_fingerprint": node_fingerprint,
             "boot_id": inventory.get("boot_id"),
             "boot_ts": inventory.get("boot_ts"),
             "core_version": inventory.get("core_version"),
             "is_docker": inventory.get("is_docker", False),
             "inventory": inventory,
+            "telemetry": telemetry,
         }
 
         pair_endpoint = f"{cleaned_url}/api/melodi_supervisor_center/agent/pair"
@@ -141,12 +195,21 @@ class SupervisorAgentService(Service):
 
         await self.apply_supervision_mode_from_db()
 
-        # Convergence initiale immédiate avec le schéma du center
+        # Convergence initiale immédiate uniquement si l'instance est déjà approuvée
+        inst_status = data.get("status", "active")
+        if inst_status == "pending_approval":
+            await self.app.save_config_db("last_sync_status", "pending_approval", prefix=CFG_PREFIX)
+            return {
+                "success": True,
+                "message": "Instance enrôlée et en attente d'approbation par le Superviseur Central.",
+                "data": {"instance_id": data["instance_id"], "status": "pending_approval"},
+            }, 200
+
         sync_result = await self.sync_with_center()
         return {
             "success": True,
             "message": "Instance enrôlée et passée en mode supervisé ('managed').",
-            "data": {"instance_id": data["instance_id"], "sync": sync_result},
+            "data": {"instance_id": data["instance_id"], "status": inst_status, "sync": sync_result},
         }, 200
 
     async def disconnect_from_center(self) -> dict[str, Any]:
@@ -162,13 +225,16 @@ class SupervisorAgentService(Service):
             return None
 
         inventory = await self._call_base_hook("supervisor_get_inventory")
+        telemetry = SupervisorTelemetryCollector.collect(self._app_root())
         body_dict = {
             "hostname": socket.gethostname(),
+            "node_fingerprint": SupervisorTelemetryCollector.compute_node_fingerprint(self._app_root()),
             "boot_id": inventory.get("boot_id"),
             "boot_ts": inventory.get("boot_ts"),
             "core_version": inventory.get("core_version"),
             "is_docker": inventory.get("is_docker", False),
             "inventory": inventory,
+            "telemetry": telemetry,
         }
         body_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
         path = "/api/melodi_supervisor_center/agent/heartbeat"
@@ -189,6 +255,10 @@ class SupervisorAgentService(Service):
             res = resp.json()
 
         data = (res or {}).get("data") or {}
+        if data.get("pending_approval"):
+            await self.app.save_config_db("last_sync_status", "pending_approval", prefix=CFG_PREFIX)
+            return data
+
         cmd = data.get("command")
         if cmd == "restart":
             await self._call_base_hook("supervisor_restart", {"delay": 0.3})
@@ -328,13 +398,25 @@ class SupervisorAgentService(Service):
                             if os.path.exists(zip_path):
                                 os.remove(zip_path)
 
-                # 4. Cluster Sync / Redis Global config diff (application à chaud sans redémarrage)
-                cluster_sync_spec = manifest.get("cluster_sync")
-                if isinstance(cluster_sync_spec, dict) and cluster_sync_spec:
-                    r = await self._call_base_hook("supervisor_apply_cluster_sync_config", cluster_sync_spec)
+                # 4. Group Config (Profil de groupe : DB, PgBouncer, Read Replica, Workers, ClusterSync)
+                group_config_spec = manifest.get("group_config")
+                if isinstance(group_config_spec, dict) and group_config_spec:
+                    r = await self._call_base_hook("supervisor_apply_group_config", group_config_spec)
                     if not r.get("success"):
-                        raise RuntimeError(r.get("error") or "Échec application configuration cluster_sync")
-                    actions_done.append("cluster_sync:applied")
+                        raise RuntimeError(r.get("error") or "Échec application configuration de groupe")
+                    if r.get("applied"):
+                        for sec_name in (r.get("changed_sections") or []):
+                            actions_done.append(f"group_config:{sec_name}")
+                    if r.get("needs_restart"):
+                        needs_restart = True
+                else:
+                    # 4b. Rétrocompatibilité Cluster Sync / Redis Global sans profil de groupe
+                    cluster_sync_spec = manifest.get("cluster_sync")
+                    if isinstance(cluster_sync_spec, dict) and cluster_sync_spec:
+                        r = await self._call_base_hook("supervisor_apply_cluster_sync_config", cluster_sync_spec)
+                        if not r.get("success"):
+                            raise RuntimeError(r.get("error") or "Échec application configuration cluster_sync")
+                        actions_done.append("cluster_sync:applied")
 
                 mv = int(manifest.get("manifest_version") or 1)
                 await self.app.save_config_db("synced_manifest_version", str(mv), prefix=CFG_PREFIX)
